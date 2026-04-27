@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-sync"
+version = "0.1.0"
+description = "iPhone home screen widget sync for Claude Code usage windows"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+claude-sync = "claudesync.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["claudesync*"]
