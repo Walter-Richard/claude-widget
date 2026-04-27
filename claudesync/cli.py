@@ -17,7 +17,7 @@ def cmd_install() -> None:
 
     try:
         install()
-        print("✓ Background sync installed — runs every 5 minutes on login")
+        print("✓ Background sync installed — runs every minute on login")
     except NotImplementedError as e:
         print(f"  Note: {e}")
 

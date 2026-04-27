@@ -1,77 +1,76 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone, timedelta
+import os
+import shutil
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
-WINDOW_HOURS = 5
-CLAUDE_DIR = Path.home() / ".claude" / "projects"
+# Common install locations on macOS — checked in order. Used because launchd
+# spawns processes with a minimal PATH and won't find Homebrew/npm-global bins
+# unless we hand them an absolute path.
+_CCUSAGE_CANDIDATES = [
+    "/opt/homebrew/bin/ccusage",
+    "/usr/local/bin/ccusage",
+    str(Path.home() / ".npm-global" / "bin" / "ccusage"),
+    str(Path.home() / ".volta" / "bin" / "ccusage"),
+]
+
+
+def _find_ccusage() -> str | None:
+    for p in _CCUSAGE_CANDIDATES:
+        if Path(p).is_file() and os.access(p, os.X_OK):
+            return p
+    return shutil.which("ccusage")
 
 
 def _parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
-def scan_messages(since: datetime | None = None) -> list[dict]:
-    """Return assistant messages with usage data from the last WINDOW_HOURS hours."""
-    if since is None:
-        since = datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
-
-    messages = []
-    if not CLAUDE_DIR.exists():
-        return messages
-
-    for jsonl_file in CLAUDE_DIR.rglob("*.jsonl"):
-        try:
-            with open(jsonl_file, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    if record.get("type") != "assistant":
-                        continue
-
-                    usage = record.get("message", {}).get("usage")
-                    if not usage:
-                        continue
-
-                    ts_str = record.get("timestamp")
-                    if not ts_str:
-                        continue
-
-                    try:
-                        ts = _parse_ts(ts_str)
-                    except (ValueError, TypeError):
-                        continue
-
-                    if ts < since:
-                        continue
-
-                    messages.append(
-                        {
-                            "timestamp": ts,
-                            "input_tokens": usage.get("input_tokens", 0),
-                            "output_tokens": usage.get("output_tokens", 0),
-                            "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
-                            "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
-                        }
-                    )
-        except (OSError, PermissionError):
-            continue
-
-    return sorted(messages, key=lambda m: m["timestamp"])
+def get_active_block() -> dict | None:
+    """Run `ccusage blocks --active --json` and return the active block, if any."""
+    bin_path = _find_ccusage()
+    if not bin_path:
+        return None
+    # ccusage is a Node script — its bin is a shim that needs `node` on PATH.
+    # launchd spawns us with a stripped PATH, so we extend it with the
+    # directories where Homebrew/npm-global typically install node.
+    env = os.environ.copy()
+    extra_paths = ["/opt/homebrew/bin", "/usr/local/bin"]
+    env["PATH"] = ":".join(extra_paths + [env.get("PATH", "")])
+    try:
+        result = subprocess.run(
+            [bin_path, "blocks", "--active", "--json", "--offline"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=env,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    for block in data.get("blocks", []):
+        if block.get("isActive") and not block.get("isGap"):
+            return block
+    return None
 
 
-def calculate_window(messages: list[dict]) -> dict:
-    """Derive current window state from a sorted list of recent messages."""
+def get_usage_state() -> dict:
+    """Return the current 5-hour billing window state, sourced from ccusage.
+
+    Schema is unchanged so the widget's claude-usage.json contract holds.
+    """
+    block = get_active_block()
     now = datetime.now(timezone.utc)
 
-    if not messages:
+    if not block:
         return {
             "is_fresh": True,
             "window_started_at": None,
@@ -81,23 +80,20 @@ def calculate_window(messages: list[dict]) -> dict:
             "last_activity": None,
         }
 
-    window_started_at = messages[0]["timestamp"]
-    window_resets_at = window_started_at + timedelta(hours=WINDOW_HOURS)
-    minutes_remaining = max(0, int((window_resets_at - now).total_seconds() / 60))
+    end_ts = _parse_ts(block["endTime"])
+    minutes_remaining = max(0, int((end_ts - now).total_seconds() / 60))
 
-    tokens_in_window = sum(
-        m["input_tokens"] + m["output_tokens"] for m in messages
-    )
+    counts = block.get("tokenCounts", {})
+    # Match Anthropic's rate-limit accounting: input + output, excluding cache.
+    input_tokens = counts.get("inputTokens", 0)
+    output_tokens = counts.get("outputTokens", 0)
+    tokens_in_window = input_tokens + output_tokens
 
     return {
         "is_fresh": False,
-        "window_started_at": window_started_at.isoformat(),
-        "window_resets_at": window_resets_at.isoformat(),
+        "window_started_at": block["startTime"],
+        "window_resets_at": block["endTime"],
         "minutes_remaining": minutes_remaining,
         "tokens_in_window": tokens_in_window,
-        "last_activity": messages[-1]["timestamp"].isoformat(),
+        "last_activity": block.get("actualEndTime"),
     }
-
-
-def get_usage_state() -> dict:
-    return calculate_window(scan_messages())
