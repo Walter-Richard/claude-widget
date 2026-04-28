@@ -3,10 +3,17 @@ from datetime import datetime, timezone
 
 
 def cmd_sync() -> None:
-    from claudesync.parser import get_usage_state
+    from claudesync.parser import get_usage_state, CcusageError
     from claudesync.writer import write_usage
 
-    state = get_usage_state()
+    try:
+        state = get_usage_state()
+    except CcusageError as e:
+        # Don't overwrite a good data file with a bogus "fresh" snapshot
+        # just because ccusage hiccuped. Skip this cycle; next minute we try
+        # again. The widget keeps showing the last known-good state.
+        print(f"ccusage transient error, keeping last sync: {e}", file=sys.stderr)
+        return
     write_usage(state)
 
 

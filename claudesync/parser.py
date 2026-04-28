@@ -29,11 +29,30 @@ def _parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+class CcusageError(Exception):
+    """Raised when ccusage cannot be invoked or returns invalid output.
+
+    Distinct from "ccusage ran cleanly and reported no active block" — the
+    latter returns None and is a real fresh state.
+    """
+
+
 def get_active_block() -> dict | None:
-    """Run `ccusage blocks --active --json` and return the active block, if any."""
+    """Return the active billing block from ccusage.
+
+    Returns:
+        - dict if ccusage reports an active 5h block.
+        - None if ccusage runs successfully but reports no active block
+          (genuine fresh state — no recent activity).
+    Raises:
+        CcusageError if ccusage is missing, times out, exits non-zero,
+        or returns malformed JSON. Callers should treat this as "unknown,
+        keep prior state" rather than overwriting good data with fresh.
+    """
     bin_path = _find_ccusage()
     if not bin_path:
-        return None
+        raise CcusageError("ccusage binary not found")
+
     # ccusage is a Node script — its bin is a shim that needs `node` on PATH.
     # launchd spawns us with a stripped PATH, so we extend it with the
     # directories where Homebrew/npm-global typically install node.
@@ -48,14 +67,14 @@ def get_active_block() -> dict | None:
             timeout=20,
             env=env,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        raise CcusageError(f"subprocess failed: {e}")
     if result.returncode != 0:
-        return None
+        raise CcusageError(f"exit {result.returncode}: {result.stderr.strip()}")
     try:
         data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return None
+    except json.JSONDecodeError as e:
+        raise CcusageError(f"invalid JSON: {e}")
     for block in data.get("blocks", []):
         if block.get("isActive") and not block.get("isGap"):
             return block
